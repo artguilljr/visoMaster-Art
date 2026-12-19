@@ -65,3 +65,57 @@ CPU-only verification:
 python -m unittest discover -s tests/unit/processors -p test_performance_trace.py
 ```
 GPU performance and visual equivalence must still be checked on the PC.
+
+## Phase 2: optional session-first scheduling
+
+The first two profiling runs showed that expression reconstruction was
+serialized at LivePortraitWarpingSpade, with an average 287 ms session wait
+versus 147 ms inference for the two-face run. Queued same-session workers
+could hold reader slots in the shared gate, delaying GFPGAN's exclusive
+access and indirectly holding up other models. The comparison run still
+executed expression restoration for one face per frame.
+
+The experiment changes lock acquisition order only. Existing per-session
+serialization, the GFPGAN exclusive gate, and pre/post synchronization stay
+in place. Default ordering is unchanged unless VISOMASTER_SESSION_FIRST=1
+is set before starting Python. Set it consistently for the full process.
+
+For this comparison, use the **same settings for both tests**, with Expression
+Restoration enabled on BOTH target faces, 8 threads, 2 requested streams,
+TensorRT-Engine, and the same 1080p two-face clip. Confirm every frame has
+two expression calls in the trace. Warm up each launch before timing. Run
+the external monitor as well and record VisoMaster's average FPS. Close
+normally after each render. Repeat the pair if feasible.
+
+Windows portable installation: open PowerShell in the Git checkout
+(the nested VisoMaster-Fusion folder, beside main.py). After closing the
+app and verifying no tracked local edits, update the existing branch:
+
+```powershell
+git pull --ff-only
+$portable = (Resolve-Path "..\portable-files").Path
+$env:PYTHONPATH = (Get-Location).Path
+$env:Path = "$portable\ffmpeg-7.1.1-essentials_build\bin;$portable\git\bin;$env:Path"
+
+# Legacy ordering (control)
+Remove-Item Env:VISOMASTER_SESSION_FIRST -ErrorAction SilentlyContinue
+$env:VISOMASTER_PROFILE_DIR = "$env:USERPROFILE\Desktop\VisoMaster-Profiles\Scheduling-Legacy"
+& "$portable\python\python.exe" main.py
+
+# After the first app has closed: session-first ordering (experiment)
+$env:VISOMASTER_SESSION_FIRST = "1"
+$env:VISOMASTER_PROFILE_DIR = "$env:USERPROFILE\Desktop\VisoMaster-Profiles\Scheduling-SessionFirst"
+& "$portable\python\python.exe" main.py
+```
+
+Afterward remove both environment variables to disable the experiment and
+profiling. On successful startup, experimental mode prints
+`[PERF] Session-first inference scheduling enabled`.
+
+Compare FPS, gate waits, session waits, per-frame scope durations, VRAM and
+output quality. Waiting may shift between the two labels; use the combined
+wait per model and total rendering throughput, not a single average alone.
+Host timing cannot measure GPU kernel occupancy directly. CPU tests exercise
+both lock orders and a deterministic contention regression; GPU safety,
+performance and rendering quality must be verified on hardware before adopting
+the experimental ordering by default.

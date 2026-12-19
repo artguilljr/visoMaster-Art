@@ -1,4 +1,5 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+import os
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -25,6 +26,10 @@ if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
 
 
+# Read at import time so every worker uses the same lock ordering for the run.
+SESSION_FIRST = os.environ.get("VISOMASTER_SESSION_FIRST") == "1"
+
+
 class FunctionWorker:
     """
     Centralized dispatcher for all AI model function calls.
@@ -44,6 +49,8 @@ class FunctionWorker:
                               so they can request model loading/unloading safely.
         """
         self.mp = models_processor
+        if SESSION_FIRST:
+            print("[PERF] Session-first inference scheduling enabled")
 
         # --- Granular Locking ---
         self._session_locks: dict[int, threading.RLock] = {}
@@ -128,27 +135,35 @@ class FunctionWorker:
                 trace.mark("pre_sync")
             exclusive = self.mp.models.get("GFPGANv1.4") is session
 
-            # 2. Keep GFPGAN isolated from every other ORT/TensorRT inference.
-            with self._ort_inference_gate(exclusive):
-                if trace:
-                    trace.mark("gate_wait")
-                # 3. INFERENCE AND CORRECT POST-SYNC (Inside the session lock)
-                with session_lock:
+            # Session-first mode keeps callers queued for a busy model out of
+            # the shared inference gate. In both modes GFPGAN is exclusive,
+            # every session is serialized, and outputs are synchronized while
+            # BOTH locks are held. Use one ordering for the entire process.
+            with ExitStack() as locks:
+                if SESSION_FIRST:
+                    locks.enter_context(session_lock)
                     if trace:
                         trace.mark("session_wait")
-                    # Execute ONNX Runtime / TensorRT.
-                    session.run_with_iobinding(io_binding)
+                    locks.enter_context(self._ort_inference_gate(exclusive))
                     if trace:
-                        trace.mark("inference")
+                        trace.mark("gate_wait")
+                else:
+                    locks.enter_context(self._ort_inference_gate(exclusive))
+                    if trace:
+                        trace.mark("gate_wait")
+                    locks.enter_context(session_lock)
+                    if trace:
+                        trace.mark("session_wait")
 
-                    # 4. POST-INFERENCE SYNC (MUST BE INSIDE BOTH LOCKS)
-                    # We use ORT's native synchronization instead of PyTorch's stream sync.
-                    # PyTorch stream sync does not order ORT's internal stream.
-                    # This guarantees ORT is completely finished writing the pre-allocated output tensors
-                    # before we release the locks to the next worker thread.
-                    io_binding.synchronize_outputs()
-                    if trace:
-                        trace.mark("post_sync")
+                session.run_with_iobinding(io_binding)
+                if trace:
+                    trace.mark("inference")
+
+                # ORT's native synchronization orders its own output writes.
+                # Release neither lock until all outputs are ready.
+                io_binding.synchronize_outputs()
+                if trace:
+                    trace.mark("post_sync")
             completed = True
         finally:
             if trace:
