@@ -212,3 +212,32 @@ $env:VISOMASTER_PROFILE_DIR = "$env:USERPROFILE\Desktop\VisoMaster-Profiles\Warp
 Compare against the two-session legacy run, including FPS, both model
 call counts, memory use, combined waits and output quality. Keep both
 experiments opt-in until repeat and longer-clip validation.
+
+### Combined scheduling and dual reconstruction result
+
+The final complete pass (frames 1–208) contained 416 expression calls:
+209 primary and 207 replica. Trace phase order confirmed session-first
+mode. No trace events reported an error.
+
+| Metric | Dual sessions, legacy ordering | Dual sessions, session-first |
+| --- | ---: | ---: |
+| Reported FPS | 3.26 | 3.15 |
+| Matched frame-worker FPS | 3.761 | 3.607 |
+| Matched frame-worker elapsed time | 55.30 s | 57.66 s |
+| Mean expression scope duration per face | 388.52 ms | 440.89 ms |
+| Combined model wait per frame (overlapping worker time) | 906.90 ms | 941.43 ms |
+| External monitor peak VRAM | 7846 MiB | 7608 MiB |
+
+The combination was 4.1% slower internally than the dual-session legacy
+run. This is a single A/B pair and the difference could reflect variation;
+for now prefer the observed faster configuration, two WarpSpade sessions
+with legacy scheduling. No change to defaults and no merge into main.
+
+Next: repeat the matched pair if useful, then compare a longer original vs
+optimized clip (same two faces and settings, 8 threads, 2 streams,
+TensorRT-Engine). Inspect output quality, frame count, temporal consistency,
+VRAM peaks, errors and completion FPS. For the optimized long pass use
+VISOMASTER_WARP_SESSIONS=2 with VISOMASTER_SESSION_FIRST unset. The profiler
+has a 250,000 event cap; a long clip can exceed it. For sustained throughput
+use the external monitor and disable the internal trace, or collect a shorter
+representative trace separately.
