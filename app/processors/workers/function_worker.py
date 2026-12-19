@@ -19,7 +19,7 @@ from app.processors.perform_recast import PerformRecast
 from app.processors.face_denoiser import FaceDenoiser
 from app.processors.frame_edits import FrameEdits
 from app.processors.models_data import arcface_mapping_model_dict
-from app.processors.utils import platform_support
+from app.processors.utils import platform_support, performance_trace
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -109,31 +109,50 @@ class FunctionWorker:
 
     def run_ort_with_iobinding(self, session: Any, io_binding: Any) -> None:
         """Serialize each session and isolate GFPGAN from other ORT inference."""
-        session_lock = self._get_session_lock(session)
+        trace = performance_trace.start_ort(self.mp.models, session)
+        completed = False
+        try:
+            session_lock = self._get_session_lock(session)
+            if trace:
+                trace.mark("lock_lookup")
 
-        # 1. PRE-INFERENCE SYNC (Outside the lock)
-        # Ensure PyTorch has finished writing inputs to the GPU on the isolated worker_stream.
-        # This occurs outside the lock so other threads aren't blocked during tensor prep.
-        if self.mp.device_type == "cuda":
-            platform_support.blocking_stream_sync()
-        elif self.mp.device_type != "cpu":
-            self.mp.syncvec.cpu()
+            # 1. PRE-INFERENCE SYNC (Outside the lock)
+            # Ensure PyTorch has finished writing inputs to the GPU on the isolated worker_stream.
+            # This occurs outside the lock so other threads aren't blocked during tensor prep.
+            if self.mp.device_type == "cuda":
+                platform_support.blocking_stream_sync()
+            elif self.mp.device_type != "cpu":
+                self.mp.syncvec.cpu()
 
-        exclusive = self.mp.models.get("GFPGANv1.4") is session
+            if trace:
+                trace.mark("pre_sync")
+            exclusive = self.mp.models.get("GFPGANv1.4") is session
 
-        # 2. Keep GFPGAN isolated from every other ORT/TensorRT inference.
-        with self._ort_inference_gate(exclusive):
-            # 3. INFERENCE AND CORRECT POST-SYNC (Inside the session lock)
-            with session_lock:
-                # Execute ONNX Runtime / TensorRT.
-                session.run_with_iobinding(io_binding)
+            # 2. Keep GFPGAN isolated from every other ORT/TensorRT inference.
+            with self._ort_inference_gate(exclusive):
+                if trace:
+                    trace.mark("gate_wait")
+                # 3. INFERENCE AND CORRECT POST-SYNC (Inside the session lock)
+                with session_lock:
+                    if trace:
+                        trace.mark("session_wait")
+                    # Execute ONNX Runtime / TensorRT.
+                    session.run_with_iobinding(io_binding)
+                    if trace:
+                        trace.mark("inference")
 
-                # 4. POST-INFERENCE SYNC (MUST BE INSIDE BOTH LOCKS)
-                # We use ORT's native synchronization instead of PyTorch's stream sync.
-                # PyTorch stream sync does not order ORT's internal stream.
-                # This guarantees ORT is completely finished writing the pre-allocated output tensors
-                # before we release the locks to the next worker thread.
-                io_binding.synchronize_outputs()
+                    # 4. POST-INFERENCE SYNC (MUST BE INSIDE BOTH LOCKS)
+                    # We use ORT's native synchronization instead of PyTorch's stream sync.
+                    # PyTorch stream sync does not order ORT's internal stream.
+                    # This guarantees ORT is completely finished writing the pre-allocated output tensors
+                    # before we release the locks to the next worker thread.
+                    io_binding.synchronize_outputs()
+                    if trace:
+                        trace.mark("post_sync")
+            completed = True
+        finally:
+            if trace:
+                trace.finish(completed)
 
     # --- Models Unloaders ---
 
@@ -430,6 +449,7 @@ class FunctionWorker:
 
     # --- Face Editor Wrappers ---
 
+    @performance_trace.profile_scope("expression_restoration")
     def apply_face_expression_restorer(
         self,
         original_face_512: torch.Tensor,

@@ -17,7 +17,7 @@ import torchvision
 import numpy as np
 
 from app.processors.utils import faceutil
-from app.processors.utils import platform_support
+from app.processors.utils import platform_support, performance_trace
 
 from app.helpers.miscellaneous import (
     find_best_target_match,
@@ -615,6 +615,7 @@ class FrameWorker(threading.Thread):
             str(control_global["RecognitionModelSelection"]),
         )
 
+    @performance_trace.profile_scope("frame", frame_attribute=True)
     def process_frame(self, control: dict, stop_event: threading.Event):
         """
         Routing method:
