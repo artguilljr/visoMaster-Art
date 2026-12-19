@@ -261,3 +261,31 @@ per-face call counts are not independently verified for this longer run.
 A matched single-session render of this same clip, plus output quality
 and frame-count verification, is needed to establish the benefit and
 visual equivalence for a typical single-face workflow.
+
+### Matched longer single-face control and validation
+
+The subsequent single-session control used the same 1280x720 one-face
+clip, preset, 8 threads, and 2 requested streams. Both completed successfully
+according to the user and monitor. Internal tracing was disabled for this
+pair; replica activation is inferred from launch configuration rather than
+verified by an internal trace. The user reported good visual quality for
+the optimized output (visual review, not a pixel-by-pixel equivalence test).
+
+| Metric | Single session | Two sessions |
+| --- | ---: | ---: |
+| Reported FPS | 7.47 | 9.57 |
+| Capture duration | 735.32 s | 576.11 s |
+| Average CPU | 35.81% | 49.51% |
+| Average GPU | 33.02% | 46.52% |
+| Peak VRAM | 7502 MiB | 8056 MiB |
+| Peak GPU temperature | 70.15 C | 73.07 C |
+| Average GPU power | 107.09 W | 133.80 W |
+
+Reported FPS improved 28.1%; monitored duration fell 21.7% (159.21 s).
+Peak VRAM increased 554 MiB, leaving 4226 MiB of the reported 12282 MiB.
+In the same 480-sample window (samples 61–540), mean GPU utilization was
+33.55% vs 48.21%, and GPU readings below 10% fell from 102 to 24. The
+pair provides evidence of improved sustained GPU feeding. No independent
+frame-count/temporal-equivalence or multi-hardware validation has yet
+been conducted. Keep the optimization opt-in pending a user-facing
+setting and appropriate verification; no default or main-branch changes.
