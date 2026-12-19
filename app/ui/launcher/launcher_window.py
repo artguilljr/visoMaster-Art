@@ -33,6 +33,7 @@ from .gittools import (
     is_launcher_update_available,
     trigger_self_update_if_needed,
 )
+from .update_policy import active_branch, origin_status, update_active_branch, switch_local_branch, require_git
 from .cfgtools import (
     get_launcher_enabled_from_cfg,
     set_launcher_enabled_to_cfg,
@@ -45,7 +46,6 @@ from .cfgtools import (
     compute_models_sha256,
     check_models_presence,
     write_portable_cfg,
-    get_branch_from_cfg,
 )
 from .uiutils import (
     notify_backup_created,
@@ -87,34 +87,12 @@ ROLLBACK_COMMIT_LIMIT = 50
 
 # ---------- Update Check ----------
 def check_update_status():
-    """Return 'behind', 'up_to_date', or 'offline' after a quick origin fetch."""
-    branch = get_branch_from_cfg()
-    print(f"[Launcher] Checking for updates on branch '{branch}'...")
+    """Compare HEAD with the same branch on the configured origin."""
     try:
-        r = run_git(["fetch", "origin", branch], capture=True)
-        if r is None or r.returncode != 0:
-            err = r.stderr.strip() if r and getattr(r, "stderr", None) else "unknown"
-            print(f"[Launcher] Git fetch failed (offline?): {err}")
-            return "offline"
+        return origin_status(run_git)
     except Exception as e:
-        print(f"[Launcher] Fetch exception (offline?): {e}")
+        print(f"[Launcher] Update check unavailable: {e}")
         return "offline"
-
-    head = run_git(["rev-parse", "HEAD"], capture=True)
-    origin = run_git(["rev-parse", f"origin/{branch}"], capture=True)
-
-    if head and origin and head.returncode == 0 and origin.returncode == 0:
-        head_hash, origin_hash = head.stdout.strip(), origin.stdout.strip()
-        if head_hash != origin_hash:
-            print(
-                f"[Launcher] Local version behind origin (HEAD={head_hash[:7]} -> {origin_hash[:7]})"
-            )
-            return "behind"
-        print(f"[Launcher] Repository up to date (HEAD={head_hash[:7]})")
-        return "up_to_date"
-
-    print(f"[Launcher] Unable to read HEAD or origin/{branch}; treating as offline.")
-    return "offline"
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +334,9 @@ class LauncherWindow(QtWidgets.QWidget):
         if self.update_status == "behind":
             lay.addWidget(StatusPill("⚠️ Git updates available"))
 
+        elif self.update_status in ("ahead", "diverged"):
+            lay.addWidget(StatusPill("Local commits differ from origin — review required"))
+
         elif self.update_status == "offline":
             lay.addWidget(
                 StatusPill(
@@ -370,7 +351,7 @@ class LauncherWindow(QtWidgets.QWidget):
                 lay.addWidget(StatusPill("⚠️ Models changed"))
             if self.files_changed:
                 lay.addWidget(StatusPill("⚠️ Tracked files changed"))
-        elif self.update_status != "behind":
+        elif self.update_status == "up_to_date" and not self.launcher_update_available:
             lay.addWidget(StatusPill("✅ All components up to date"))
 
         curr, last = read_version_info()
@@ -419,11 +400,18 @@ class LauncherWindow(QtWidgets.QWidget):
         branch_label.setStyleSheet("border: none; background: transparent;")
 
         self.branch_combo = QtWidgets.QComboBox()
-        self.branch_combo.addItems(["main", "dev"])
+        try:
+            branches = require_git(run_git, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).splitlines()
+            self.branch_combo.addItems(branches)
+        except RuntimeError:
+            self.branch_combo.setEnabled(False)
 
         # Set the current branch from config without triggering the signal
         self.branch_combo.blockSignals(True)
-        self.branch_combo.setCurrentText(get_branch_from_cfg())
+        try:
+            self.branch_combo.setCurrentText(active_branch(run_git))
+        except RuntimeError:
+            self.branch_combo.setEnabled(False)
         self.branch_combo.blockSignals(False)
 
         self.branch_combo.currentTextChanged.connect(self.on_switch_branch)
@@ -517,7 +505,11 @@ class LauncherWindow(QtWidgets.QWidget):
 
     def on_switch_branch(self, new_branch: str):
         """Action to switch the git branch."""
-        current_branch = get_branch_from_cfg()
+        try:
+            current_branch = active_branch(run_git)
+        except RuntimeError as e:
+            QMessageBox.warning(self, "Branch unavailable", str(e))
+            return
         if new_branch == current_branch:
             return
 
@@ -525,7 +517,7 @@ class LauncherWindow(QtWidgets.QWidget):
             self,
             "Confirm Branch Switch",
             f"You are about to switch from '{current_branch}' to '{new_branch}'.\n\n"
-            "This will discard any local changes and synchronize with the new branch.\n"
+            "Local commits and changes will be preserved; tracked changes block switching.\n"
             "Are you sure you want to continue?",
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
         )
@@ -540,9 +532,8 @@ class LauncherWindow(QtWidgets.QWidget):
         print(f"[Launcher] Switching branch to '{new_branch}'...")
         with with_busy_state(self, busy=True, text=f"Switching to {new_branch}..."):
             try:
-                write_portable_cfg({"BRANCH": new_branch})
-                run_git(["checkout", new_branch])
-                run_git(["reset", "--hard", f"origin/{new_branch}"])
+                switched = switch_local_branch(run_git, new_branch)
+                write_portable_cfg({"BRANCH": switched})
 
                 # After switching, update config and force dependency check
                 update_current_commit_in_cfg()
@@ -566,16 +557,17 @@ class LauncherWindow(QtWidgets.QWidget):
                     self, "Error", f"Failed to switch branch:\n{e}"
                 )
                 # Revert config if it failed
-                write_portable_cfg({"BRANCH": current_branch})
+                self.branch_combo.blockSignals(True)
+                self.branch_combo.setCurrentText(active_branch(run_git))
+                self.branch_combo.blockSignals(False)
                 self._refresh_update_indicators()
 
     def on_update_git(self):
-        print("[Launcher] Checking for updates (git fetch/reset)...")
+        print("[Launcher] Checking for updates (fast-forward only)...")
         with with_busy_state(self, busy=True, text="Updating..."):
             try:
-                branch = get_branch_from_cfg()
-                run_git(["fetch", "origin", branch])
-                run_git(["reset", "--hard", f"origin/{branch}"])
+                branch = update_active_branch(run_git)
+                write_portable_cfg({"BRANCH": branch})
                 update_current_commit_in_cfg()
                 update_last_updated_in_cfg()
                 self.commits = fetch_commit_list(ROLLBACK_COMMIT_LIMIT)
@@ -592,6 +584,7 @@ class LauncherWindow(QtWidgets.QWidget):
                     )
             except Exception as e:
                 print(f"[Launcher] Error during update: {e}")
+                QMessageBox.warning(self, "Update not applied", str(e))
 
     def on_repair_installation(self):
         confirm = QtWidgets.QMessageBox.question(

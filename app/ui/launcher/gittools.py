@@ -10,8 +10,6 @@
 
 import os
 import subprocess
-import urllib.error
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 from .core import PATHS
@@ -20,27 +18,21 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 
-RELEASE_BAT_URL = "https://github.com/VisoMasterFusion/VisoMaster-Fusion/releases/latest/download/Start_Portable.bat"
-_remote_bat_cache: Path | None = None
-
-
 def _get_release_bat(force: bool = False) -> Path | None:
-    """Download the latest Start_Portable.bat from the release page (cached per session).
-
-    Returns the local path on success, or None if the download failed.
-    """
-    global _remote_bat_cache
-    if _remote_bat_cache and _remote_bat_cache.exists() and not force:
-        return _remote_bat_cache
-
+    """Use only the launcher script in the currently installed Git checkout."""
+    source = PATHS["APP_DIR"] / "scripts" / "Start_Portable.bat"
+    if not source.is_file():
+        return None
+    result = run_git(["status", "--porcelain", "--", "scripts/Start_Portable.bat"], capture=True)
+    if not result or result.returncode != 0 or result.stdout.strip():
+        return None
     target = PATHS["PORTABLE_DIR"] / "Start_Portable.bat.new"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(RELEASE_BAT_URL, str(target))
-        _remote_bat_cache = target
+        target.write_bytes(source.read_bytes())
         return target
-    except (urllib.error.URLError, OSError) as e:
-        print(f"[Launcher] Could not download latest Start_Portable.bat: {e}")
+    except OSError as e:
+        print(f"[Launcher] Unable to stage tracked launcher script: {e}")
         return None
 
 
@@ -187,7 +179,7 @@ def backup_changed_files(changed: list[str]) -> str | None:
 
 
 def is_launcher_update_available() -> bool:
-    """Check if the local Start_Portable.bat differs from the one on the release page."""
+    """Check if the local Start_Portable.bat differs from the tracked script in the installed branch."""
     root_bat = PATHS["BASE_DIR"] / "Start_Portable.bat"
     if not root_bat.exists():
         return False
@@ -212,7 +204,7 @@ def trigger_self_update_if_needed(parent_widget=None):
         QMessageBox.critical(
             parent_widget,
             "Update Error",
-            "Could not download the latest Start_Portable.bat from the release page.",
+            "Could not stage Start_Portable.bat from the installed branch.",
         )
         return
 
@@ -229,6 +221,8 @@ def trigger_self_update_if_needed(parent_widget=None):
     echo Waiting for launcher to exit...
     timeout /t 3 /nobreak >nul
     echo Replacing Start_Portable.bat...
+    copy /y "{root_bat.resolve()}" "{root_bat.resolve()}.bak"
+    if %errorlevel% neq 0 exit /b 1
     copy /y "{remote_bat.resolve()}" "{root_bat.resolve()}"
     if %errorlevel% neq 0 (
         echo ERROR: Failed to copy launcher script.

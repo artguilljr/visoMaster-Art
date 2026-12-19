@@ -40,9 +40,8 @@ echo Entering Full Setup / Command-Line Mode...
 echo.
 
 :: --- Basic Setup ---
-set "REPO_URL=https://github.com/VisoMasterFusion/VisoMaster-Fusion.git"
-for %%a in ("%REPO_URL%") do set "REPO_NAME=%%~na"
-set "APP_DIR=%BASE_DIR%%REPO_NAME%"
+set "REPO_URL=https://github.com/artguilljr/visoMaster-Art.git"
+set "APP_DIR=%BASE_DIR%VisoMaster-Fusion"
 
 :: Define portable tool paths
 set "PORTABLE_DIR=%BASE_DIR%portable-files"
@@ -105,8 +104,8 @@ echo Using branch: !BRANCH!
 :: --- Step 3: Clone or update repository ---
 if not exist "%APP_DIR%\.git" (
     if exist "%APP_DIR%" (
-        echo WARNING: %APP_DIR% exists but is not a git repo. Cleaning folder...
-        rmdir /s /q "%APP_DIR%"
+        echo ERROR: Existing folder is not a Git repository. No files removed.
+        exit /b 1
     )
     echo Cloning repository on branch '%BRANCH%'...
     "%GIT_EXE%" clone --branch "%BRANCH%" "%REPO_URL%" "%APP_DIR%"
@@ -121,14 +120,15 @@ if not exist "%APP_DIR%\.git" (
 
     pushd "%APP_DIR%"
 
-    "%GIT_EXE%" checkout %BRANCH%
-    if !ERRORLEVEL! neq 0 (
-        echo ERROR: Failed to checkout branch.
+    set "BRANCH="
+    for /f "tokens=*" %%i in ('"%GIT_EXE%" symbolic-ref --short HEAD') do set "BRANCH=%%i"
+    if not defined BRANCH (
+        echo Detached HEAD. No update applied.
         popd
         exit /b 1
     )
 
-    "%GIT_EXE%" fetch
+    "%GIT_EXE%" fetch origin
     if !ERRORLEVEL! neq 0 (
         echo ERROR: Failed to fetch updates.
         popd
@@ -136,16 +136,21 @@ if not exist "%APP_DIR%\.git" (
     )
 
     for /f "tokens=*" %%i in ('"%GIT_EXE%" rev-parse HEAD') do set "LOCAL=%%i"
-    for /f "tokens=*" %%i in ('"%GIT_EXE%" rev-parse origin/%BRANCH%') do set "REMOTE=%%i"
+    for /f "tokens=*" %%i in ('"%GIT_EXE%" rev-parse origin/!BRANCH!') do set "REMOTE=%%i"
 
+    if not defined REMOTE (
+        echo No matching origin branch. No update applied.
+        popd
+        exit /b 1
+    )
     if "!LOCAL!" neq "!REMOTE!" (
-        echo Updates available on branch %BRANCH%.
-        choice /c YN /m "Do you want to update? (This will discard local changes) (Y/N) "
+        echo Updates available on branch !BRANCH!.
+        choice /c YN /m "Do you want to attempt a fast-forward update? (Y/N) "
         if !ERRORLEVEL! equ 1 (
-            echo Resetting local repository to match remote...
-            "%GIT_EXE%" reset --hard origin/%BRANCH%
+            echo Applying fast-forward update...
+            "%GIT_EXE%" merge --ff-only "origin/!BRANCH!"
             if !ERRORLEVEL! neq 0 (
-                echo ERROR: Failed to reset repository.
+                echo ERROR: Fast-forward not possible. No hard reset performed.
                 popd
                 exit /b 1
             )
@@ -259,19 +264,12 @@ if "%LAUNCHER_ENABLED%"=="1" (
 
 :self_update_check
     set "ROOT_BAT=%BASE_DIR%Start_Portable.bat"
-    set "REMOTE_URL=https://github.com/VisoMasterFusion/VisoMaster-Fusion/releases/latest/download/Start_Portable.bat"
-    set "REMOTE_BAT=%PORTABLE_DIR%\Start_Portable.bat.new"
+    set "REMOTE_BAT=%APP_DIR%\scripts\Start_Portable.bat"
 
     if not exist "%ROOT_BAT%" goto :eof
+    if not exist "%REMOTE_BAT%" goto :eof
 
-    echo Checking for launcher script updates...
-    powershell -Command "try { (New-Object Net.WebClient).DownloadFile('%REMOTE_URL%', '%REMOTE_BAT%'); exit 0 } catch { exit 1 }"
-    if !ERRORLEVEL! neq 0 (
-        echo WARNING: Could not download latest Start_Portable.bat from release page. Skipping self-update check.
-        if exist "%REMOTE_BAT%" del "%REMOTE_BAT%" >nul 2>&1
-        goto :eof
-    )
-
+    echo Checking installed branch launcher script...
     fc /b "%ROOT_BAT%" "%REMOTE_BAT%" > nul
     if errorlevel 1 (
         echo A new version of the launcher script Start_Portable.bat is available.
@@ -289,13 +287,14 @@ if "%LAUNCHER_ENABLED%"=="1" (
                 echo echo Waiting for main script to exit...
                 echo timeout /t 2 /nobreak ^>nul
                 echo echo Replacing Start_Portable.bat...
+                echo copy /y "%ROOT_BAT%" "%ROOT_BAT%.bak"
+                echo if errorlevel 1 exit /b 1
                 echo copy /y "%REMOTE_BAT%" "%ROOT_BAT%"
                 echo if errorlevel 1 ^(
                 echo     echo ERROR: Failed to update launcher script.
                 echo     pause
                 echo     exit /b 1
                 echo ^)
-                echo del "%REMOTE_BAT%"
                 echo echo Update complete. Relaunching...
                 echo start "" /d "%BASE_DIR%" "%ROOT_BAT%"
                 echo del "%%~f0"
@@ -305,8 +304,6 @@ if "%LAUNCHER_ENABLED%"=="1" (
             start "" cmd /c "!UPDATER_BAT!"
             exit
         )
-    ) else (
-        del "%REMOTE_BAT%" >nul 2>&1
     )
 goto :eof
 
