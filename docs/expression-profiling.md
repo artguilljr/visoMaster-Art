@@ -241,3 +241,23 @@ VISOMASTER_WARP_SESSIONS=2 with VISOMASTER_SESSION_FIRST unset. The profiler
 has a 250,000 event cap; a long clip can exceed it. For sustained throughput
 use the external monitor and disable the internal trace, or collect a shorter
 representative trace separately.
+
+### Longer workload check: 720p, single face
+
+A separate reported single-face 1280x720 render with 8 threads and 2
+requested streams, under the recommended dual-session launch, completed
+at 9.57 reported FPS. The external monitor captured 576 seconds (9.6 min),
+49.51% average CPU, 46.52% average GPU, peak VRAM 8056 of 12282 MiB
+(65.6%), peak temperature 73.07 C, and peak power 161.29 W. During the
+central eight-minute sample window (samples 61–540) GPU averaged 48.21%,
+CPU 50.95%, and 24/480 GPU samples were below 10%. VRAM increased in
+steps and remained at 8056 MiB through the ninth full minute; this run
+does not establish a memory leak or guarantee longer-term behavior.
+
+This is a different resolution, duration and number of faces from the
+short 1080p test; do not calculate an optimization speedup across those
+workloads. No internal trace was collected, so replica activation and
+per-face call counts are not independently verified for this longer run.
+A matched single-session render of this same clip, plus output quality
+and frame-count verification, is needed to establish the benefit and
+visual equivalence for a typical single-face workflow.
