@@ -289,3 +289,23 @@ pair provides evidence of improved sustained GPU feeding. No independent
 frame-count/temporal-equivalence or multi-hardware validation has yet
 been conducted. Keep the optimization opt-in pending a user-facing
 setting and appropriate verification; no default or main-branch changes.
+
+### Integrated user setting
+
+In Settings → General, select **LivePortrait Reconstruction Sessions**:
+
+- **Standard (1)** (default): the existing single-session behavior.
+- **High Performance (2)**: opt-in independent reconstruction sessions with
+  legacy lock ordering on compatible TensorRT and Apple Silicon CoreML paths.
+
+Stop processing before changing the setting, and save your usual settings or
+preset. Remove any old VISOMASTER_WARP_SESSIONS, VISOMASTER_SESSION_FIRST and
+VISOMASTER_PROFILE_DIR launch overrides for normal use. The replica is created
+lazily after warming up the primary. Memory guards and failed creation fall
+back to the primary session; the Windows guard checks 4 GiB before creation
+and 2 GiB after. Apple Silicon uses available system memory (6 GiB before,
+4 GiB after), not CUDA VRAM. CoreML may serialize or compete for resources;
+Mac throughput must be verified on actual hardware before recommending this
+mode. No claim of Mac speedup is made. Windows benchmark figures above refer
+to the tested experimental implementation; the integrated UI requires a
+runtime smoke test. CPU-side unit tests exercise routing and memory fallback.

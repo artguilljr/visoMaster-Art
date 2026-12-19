@@ -35,7 +35,7 @@ from torchvision.transforms import v2
 
 from app.processors.utils import faceutil
 from app.processors.utils import platform_support
-from app.processors.utils.warp_replica import WarpReplicaRouter, WARP_MODEL, WARP_REPLICA
+from app.processors.utils.warp_replica import WarpReplicaRouter, WARP_MODEL, WARP_REPLICA, requested_sessions
 
 from PySide6 import QtCore
 
@@ -254,7 +254,7 @@ class ModelsProcessor(QtCore.QObject):
 
         # Initialize models and models_path dictionaries
         self.models: Dict[str, Any] = {}
-        self.warp_replica = WarpReplicaRouter(os.environ.get("VISOMASTER_WARP_SESSIONS") == "2")
+        self.warp_replica = WarpReplicaRouter(False)
         self.models_path: Dict[str, str] = {}
         self.models_data: Dict[str, Dict[str, Any]] = {}
 
@@ -556,7 +556,7 @@ class ModelsProcessor(QtCore.QObject):
         """
         slot = WARP_REPLICA if _warp_replica else model_name
         with self.model_lock:
-            if _warp_replica and (model_name != WARP_MODEL or self.provider_name not in ("TensorRT", "TensorRT-Engine")):
+            if _warp_replica and (model_name != WARP_MODEL or self._warp_replica_provider() is None):
                 return None
             if self.models.get(slot):
                 return self.models[slot]
@@ -586,7 +586,7 @@ class ModelsProcessor(QtCore.QObject):
 
             # A replica must reuse a completed engine cache, never start the
             # isolated build/probe or overwrite the primary EP context file.
-            if _warp_replica:
+            if _warp_replica and self.provider_name != "CoreML":
                 if cache_state is None:
                     return None
                 model_trt_options["trt_dump_ep_context_model"] = False
@@ -629,8 +629,8 @@ class ModelsProcessor(QtCore.QObject):
 
             if _warp_replica:
                 primary = self.models.get(WARP_MODEL)
-                if (not is_tensorrt_load or primary is None
-                        or "TensorrtExecutionProvider" not in primary.get_providers()):
+                if (primary is None
+                        or self._warp_replica_provider() not in primary.get_providers()):
                     return None
 
             if onnx_path.lower().endswith(".onnx"):
@@ -800,7 +800,7 @@ class ModelsProcessor(QtCore.QObject):
 
                 if _warp_replica:
                     primary = self.models.get(WARP_MODEL)
-                    if (primary is None or "TensorrtExecutionProvider" not in model_instance.get_providers()
+                    if (primary is None or self._warp_replica_provider() not in model_instance.get_providers()
                             or primary.get_providers() != model_instance.get_providers()):
                         print("[PERF] Warp replica provider mismatch; keeping one session")
                         return None
@@ -840,21 +840,53 @@ class ModelsProcessor(QtCore.QObject):
                 if build_was_triggered:
                     self.hide_build_dialog.emit()
 
+    def _warp_sessions_requested(self):
+        return requested_sessions(
+            getattr(self.main_window, "control", {}),
+            os.environ.get("VISOMASTER_WARP_SESSIONS"),
+        ) == 2
+
+    def _warp_replica_provider(self):
+        if self.device_type == "cuda" and self.provider_name in ("TensorRT", "TensorRT-Engine"):
+            return "TensorrtExecutionProvider"
+        if self.provider_name == "CoreML" and platform_support.has_neural_engine():
+            return "CoreMLExecutionProvider"
+        return None
+
+    def _warp_available_memory(self):
+        if self.device_type == "cuda":
+            return torch.cuda.mem_get_info(self.gpu_id)[0]
+        # CoreML uses unified memory. psutil reports system memory available,
+        # not a GPU-specific capacity. A larger reserve is kept for macOS.
+        import psutil
+
+        return psutil.virtual_memory().available
+
     def select_warp_session(self, primary):
-        """Return a primary or one experimental replica; never lock during inference."""
-        if not self.warp_replica.enabled:
+        """Choose an independent session, retaining a single-session fallback."""
+        enabled = self._warp_sessions_requested() and self._warp_replica_provider() is not None
+        if not enabled and not self.warp_replica.enabled:
             return primary
         with self.model_lock:
             if self.models.get(WARP_MODEL) is not primary:
                 return primary
-            if self.device_type != "cuda" or self.provider_name not in ("TensorRT", "TensorRT-Engine"):
+            if not enabled:
+                self._discard_warp_replica()
+                self.warp_replica.reset()
+                self.warp_replica.enabled = False
                 return primary
+            if not self.warp_replica.enabled:
+                self.warp_replica.reset()
+                self.warp_replica.enabled = True
+            unified = self.provider_name == "CoreML"
             return self.warp_replica.select(
                 primary,
                 self.models,
-                lambda: torch.cuda.mem_get_info(self.gpu_id)[0],
+                self._warp_available_memory,
                 lambda: self.load_model(WARP_MODEL, _warp_replica=True),
                 self._discard_warp_replica,
+                minimum_before=6 if unified else 4,
+                minimum_after=4 if unified else 2,
             )
 
     def mark_warp_session_ready(self, session):
@@ -864,7 +896,7 @@ class ModelsProcessor(QtCore.QObject):
                     self.warp_replica.ready = True
 
     def _discard_warp_replica(self):
-        # Caller holds model_lock; active calls retain their own session reference.
+        # Caller holds model_lock; in-flight calls retain a local reference.
         self.models.pop(WARP_REPLICA, None)
         gc.collect()
 

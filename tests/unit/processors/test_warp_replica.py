@@ -1,5 +1,6 @@
 """CPU-only validation of opt-in WarpSpade replica routing and loader changes."""
 import ast
+import os
 import importlib.util
 from pathlib import Path
 import threading
@@ -16,6 +17,21 @@ GIB = 1024 ** 3
 
 
 class ReplicaTests(unittest.TestCase):
+    def test_saved_setting_and_override(self):
+        self.assertEqual(mod.requested_sessions({}), 1)
+        self.assertEqual(mod.requested_sessions({mod.WARP_CONTROL: mod.PERFORMANCE}), 2)
+        self.assertEqual(mod.requested_sessions({mod.WARP_CONTROL: mod.PERFORMANCE}, "1"), 1)
+        self.assertEqual(mod.requested_sessions({}, "2"), 2)
+
+    def test_unified_memory_guard(self):
+        router = mod.WarpReplicaRouter(True)
+        router.ready = True
+        self.free = 5 * GIB
+        self.assertIs(router.select(self.primary, self.models, lambda: self.free,
+                                    self.load, self.discard, minimum_before=6,
+                                    minimum_after=4), self.primary)
+        self.assertEqual(self.loads, 0)
+
     def setUp(self):
         self.primary = object()
         self.replica = object()
@@ -129,11 +145,12 @@ class ReplicaTests(unittest.TestCase):
         )
         namespace = {
             "Any": object, "WARP_MODEL": mod.WARP_MODEL, "WARP_REPLICA": mod.WARP_REPLICA,
-            "onnxruntime": runtime, "fp16_safe_models_list": {mod.WARP_MODEL},
+            "os": os, "onnxruntime": runtime, "fp16_safe_models_list": {mod.WARP_MODEL},
         }
         exec(compile(ast.Module(body=[method], type_ignores=[]), "<real loader>", "exec"), namespace)
         mgr = types.SimpleNamespace(
             model_lock=threading.RLock(), provider_name="TensorRT-Engine",
+            _warp_replica_provider=lambda: "TensorrtExecutionProvider",
             models={mod.WARP_MODEL: primary},
             models_path={mod.WARP_MODEL: "warp.onnx"},
             _ensure_trt_ready_onnx=lambda name, path: path,
@@ -157,6 +174,43 @@ class ReplicaTests(unittest.TestCase):
         mgr._check_tensorrt_cache_state = lambda name, path: None
         self.assertIsNone(load(mgr, mod.WARP_MODEL, _warp_replica=True))
         self.assertEqual(len(constructors), 1)
+
+    def test_real_coreml_loader_without_trt_cache(self):
+        source = ROOT / "app/processors/models_processor.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ModelsProcessor")
+        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "load_model")
+        constructors = []
+        class Session:
+            def get_providers(self):
+                return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        primary = Session()
+        def constructor(path, sess_options, providers):
+            constructors.append((path, providers))
+            return Session()
+        namespace = {
+            "Any": object, "WARP_MODEL": mod.WARP_MODEL, "WARP_REPLICA": mod.WARP_REPLICA,
+            "onnxruntime": types.SimpleNamespace(SessionOptions=types.SimpleNamespace, InferenceSession=constructor),
+            "fp16_safe_models_list": set(), "os": os,
+        }
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "<real loader>", "exec"), namespace)
+        opts = {"ModelFormat": "MLProgram", "RequireStaticInputShapes": "1"}
+        mgr = types.SimpleNamespace(
+            model_lock=threading.RLock(), provider_name="CoreML",
+            _warp_replica_provider=lambda: "CoreMLExecutionProvider",
+            models={mod.WARP_MODEL: primary},
+            models_path={mod.WARP_MODEL: "warp.onnx"},
+            _ensure_trt_ready_onnx=lambda name, path: path,
+            trt_ep_options={"trt_engine_cache_enable": True},
+            _check_tensorrt_cache_state=lambda name, path: None,
+            providers=[("CoreMLExecutionProvider", opts), "CPUExecutionProvider"],
+        )
+        replica = namespace["load_model"](mgr, mod.WARP_MODEL, _warp_replica=True)
+        self.assertIsNotNone(replica)
+        self.assertIsNot(replica, primary)
+        self.assertIs(mgr.models[mod.WARP_MODEL], primary)
+        self.assertIs(mgr.models[mod.WARP_REPLICA], replica)
+        self.assertEqual(constructors, [("warp.onnx", mgr.providers)])
 
 
 if __name__ == "__main__":

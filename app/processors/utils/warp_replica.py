@@ -6,6 +6,15 @@ uses the existing per-session lock and shared/exclusive inference gate.
 
 WARP_MODEL = "LivePortraitWarpingSpade"
 WARP_REPLICA = "LivePortraitWarpingSpadeReplica"
+WARP_CONTROL = "WarpSessionsSelection"
+STANDARD = "Standard (1)"
+PERFORMANCE = "High Performance (2)"
+
+
+def requested_sessions(control, override=None):
+    if override in ("1", "2"):
+        return int(override)
+    return 2 if control.get(WARP_CONTROL, STANDARD) == PERFORMANCE else 1
 _GIB = 1024 ** 3
 
 
@@ -19,22 +28,22 @@ class WarpReplicaRouter:
         self.attempted = False
         self.use_replica_next = True
 
-    def select(self, primary, models, free_bytes, load, discard):
+    def select(self, primary, models, free_bytes, load, discard, *, minimum_before=4, minimum_after=2):
         if not self.enabled or not self.ready:
             return primary
         replica = models.get(WARP_REPLICA)
         if replica is None and not self.attempted:
             self.attempted = True
             try:
-                if free_bytes() < 4 * _GIB:
-                    print("[PERF] Warp replica skipped: less than 4 GiB free VRAM")
+                if free_bytes() < minimum_before * _GIB:
+                    print(f"[PERF] Warp replica skipped: less than {minimum_before} GiB memory available")
                     return primary
                 replica = load()
-                if replica is not None and free_bytes() < 2 * _GIB:
+                if replica is not None and free_bytes() < minimum_after * _GIB:
                     # Drop the local reference before removing the cached copy.
                     replica = None
                     discard()
-                    print("[PERF] Warp replica discarded: less than 2 GiB free VRAM")
+                    print(f"[PERF] Warp replica discarded: less than {minimum_after} GiB memory available")
                     return primary
                 if replica is not None:
                     print("[PERF] Two independent warp sessions enabled")

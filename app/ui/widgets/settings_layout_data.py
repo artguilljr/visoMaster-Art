@@ -3,6 +3,7 @@ from typing import Any
 import cv2
 
 from app.processors.utils import platform_support
+from app.processors.utils.warp_replica import WARP_CONTROL, STANDARD, PERFORMANCE
 from app.ui.widgets.actions import control_actions
 
 EXPERIMENTAL_SETTINGS_CONTROL_KEYS = frozenset(
@@ -76,6 +77,13 @@ SETTINGS_LAYOUT_DATA: Any = {
             "default": "1",
             "step": 1,
             "help": "Set number of Worker Streams while playing and recording. Depends strongly on GPU VRAM. Will be used on new processing task.",
+        },
+        WARP_CONTROL: {
+            "level": 1,
+            "label": "LivePortrait Reconstruction Sessions",
+            "options": [STANDARD, PERFORMANCE],
+            "default": STANDARD,
+            "help": "High Performance uses a second reconstruction session on TensorRT or Apple Silicon CoreML when memory allows. Stop rendering before changing. CoreML performance may vary.",
         },
         "KeepControlsToggle": {
             "level": 1,
