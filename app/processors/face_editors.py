@@ -13,6 +13,7 @@ from torchvision.transforms import v2
 
 from app.processors.models_data import models_dir
 from app.processors.utils import faceutil
+from app.processors.utils.warp_replica import WARP_MODEL
 
 if TYPE_CHECKING:
     from app.processors.models_processor import ModelsProcessor
@@ -156,7 +157,8 @@ class FaceEditors:
         session = self.models_processor.models.get(model_name)
         if session is None:
             raise RuntimeError(f"Model {model_name} not loaded")
-        model = session
+        model = (self.models_processor.select_warp_session(session)
+                 if model_name == WARP_MODEL else session)
         io_binding = model.io_binding()
 
         # Bind model inputs by mapping tensor names to their memory pointers.
@@ -192,6 +194,8 @@ class FaceEditors:
 
         try:
             self.function_worker.run_ort_with_iobinding(model, io_binding)
+            if model_name == WARP_MODEL:
+                self.models_processor.mark_warp_session_ready(model)
         finally:
             if is_lazy_build:
                 self.models_processor.hide_build_dialog.emit()

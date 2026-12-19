@@ -119,3 +119,57 @@ Host timing cannot measure GPU kernel occupancy directly. CPU tests exercise
 both lock orders and a deterministic contention regression; GPU safety,
 performance and rendering quality must be verified on hardware before adopting
 the experimental ordering by default.
+
+## Phase 3A: opt-in second reconstruction session
+
+Phase 2 reduced combined lock wait but did not improve matched final-pass
+throughput (2.653 vs 2.650 frame-worker FPS). Both complete passes produced
+two expression calls per frame. LivePortraitWarpingSpade remained serialized.
+
+The new experiment alternates reconstruction calls between the primary and
+one independent ONNX Runtime TensorRT session. It uses the same ONNX path,
+cache naming and precision configuration; existing locks still serialize
+each individual session and GFPGAN remains exclusive. It does not change
+batch shape, other models, or the output algorithm. This can increase GPU
+memory use and does not guarantee faster inference.
+
+The extra session is attempted only after the first successful primary
+inference, if the TensorRT engine cache passes the existing validity check
+and there is at least 4 GiB of free VRAM. The loader does not run the replica
+through its isolated engine probe or dump another EP context file. ORT may
+still compile internally if it rejects the existing cache. A failed load or
+less than 2 GiB free immediately after loading falls back to the primary.
+These are conservative checks, not complete protection against peak
+allocation or native driver errors. The attempt is limited to once per
+model lifetime. Unloading the primary also unloads the replica.
+
+On the Windows portable checkout, close the app and run:
+
+```powershell
+git pull --ff-only
+$portable = (Resolve-Path "..\portable-files").Path
+$env:PYTHONPATH = (Get-Location).Path
+$env:Path = "$portable\ffmpeg-7.1.1-essentials_build\bin;$portable\git\bin;$env:Path"
+
+# Use legacy ordering to isolate the effect of an additional session.
+Remove-Item Env:VISOMASTER_SESSION_FIRST -ErrorAction SilentlyContinue
+$env:VISOMASTER_WARP_SESSIONS = "2"
+$env:VISOMASTER_PROFILE_DIR = "$env:USERPROFILE\Desktop\VisoMaster-Profiles\Warp-TwoSessions"
+& "$portable\python\python.exe" main.py
+```
+
+Warm up with BOTH faces enabled for expression restoration; watch for
+`[PERF] Two independent warp sessions enabled`. If the replica is skipped,
+note the message and do not raise the memory guard or clear caches to
+force it. Use 8 threads, 2 CUDA streams, TensorRT-Engine and the same
+seven-second clip. Use the external monitor. Close normally and send
+both monitoring CSVs and the internal trace. Verify both faces and compare
+output against the control. A successful replica appears in the trace as
+`LivePortraitWarpingSpadeReplica`; compare counts and combined wait and
+inference distributions for both sessions. Preview frames can repeat, so
+isolate the final complete render.
+
+To return to the single-session configuration, close the app and run
+`Remove-Item Env:VISOMASTER_WARP_SESSIONS -ErrorAction SilentlyContinue`.
+Default startup stays single-session. The experimental session-first option
+is independent and should remain disabled for this test.

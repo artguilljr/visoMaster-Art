@@ -35,6 +35,7 @@ from torchvision.transforms import v2
 
 from app.processors.utils import faceutil
 from app.processors.utils import platform_support
+from app.processors.utils.warp_replica import WarpReplicaRouter, WARP_MODEL, WARP_REPLICA
 
 from PySide6 import QtCore
 
@@ -253,6 +254,7 @@ class ModelsProcessor(QtCore.QObject):
 
         # Initialize models and models_path dictionaries
         self.models: Dict[str, Any] = {}
+        self.warp_replica = WarpReplicaRouter(os.environ.get("VISOMASTER_WARP_SESSIONS") == "2")
         self.models_path: Dict[str, str] = {}
         self.models_data: Dict[str, Dict[str, Any]] = {}
 
@@ -545,14 +547,19 @@ class ModelsProcessor(QtCore.QObject):
             except Exception as e:
                 print(f"[WARN] Failed to clean auxiliary files in {cache_dir}: {e}")
 
-    def load_model(self, model_name: str, session_options: Any = None) -> Any | None:
+    def load_model(
+        self, model_name: str, session_options: Any = None, *, _warp_replica=False
+    ) -> Any | None:
         """
         Loads an AI model (ONNX) with thread safety.
         Handles checking for existing TensorRT caches and launching the build probe if needed.
         """
+        slot = WARP_REPLICA if _warp_replica else model_name
         with self.model_lock:
-            if self.models.get(model_name):
-                return self.models[model_name]
+            if _warp_replica and (model_name != WARP_MODEL or self.provider_name not in ("TensorRT", "TensorRT-Engine")):
+                return None
+            if self.models.get(slot):
+                return self.models[slot]
 
             model_instance = None
             onnx_path = self.models_path.get(model_name)
@@ -576,6 +583,13 @@ class ModelsProcessor(QtCore.QObject):
 
             # --- DETECT TRT CACHE STATE ---
             cache_state = self._check_tensorrt_cache_state(model_name, onnx_path)
+
+            # A replica must reuse a completed engine cache, never start the
+            # isolated build/probe or overwrite the primary EP context file.
+            if _warp_replica:
+                if cache_state is None:
+                    return None
+                model_trt_options["trt_dump_ep_context_model"] = False
 
             if cache_state == "LEGACY":
                 print(
@@ -612,6 +626,12 @@ class ModelsProcessor(QtCore.QObject):
                 (p[0] if isinstance(p, tuple) else p) == "TensorrtExecutionProvider"
                 for p in model_providers
             )
+
+            if _warp_replica:
+                primary = self.models.get(WARP_MODEL)
+                if (not is_tensorrt_load or primary is None
+                        or "TensorrtExecutionProvider" not in primary.get_providers()):
+                    return None
 
             if onnx_path.lower().endswith(".onnx"):
                 # Only run the isolated probe if TensorRT is the target provider
@@ -735,7 +755,7 @@ class ModelsProcessor(QtCore.QObject):
                                 "[ERROR] The model will not be loaded. This is likely a fatal TensorRT/CUDA error."
                             )
                             traceback.print_exc()
-                            self.models[model_name] = (
+                            self.models[slot] = (
                                 None  # Ensure it's marked as not loaded
                             )
                             return None  # Abort the load
@@ -744,11 +764,11 @@ class ModelsProcessor(QtCore.QObject):
             try:
                 # MP-01: Double-checked load after re-acquiring the lock.
                 # Another thread may have loaded this model while we were in the probe.
-                if self.models.get(model_name):
+                if self.models.get(slot):
                     print(
                         f"[INFO] Skipped loading: {model_name} is already loaded in memory (post-probe check)."
                     )
-                    return self.models.get(model_name)
+                    return self.models.get(slot)
 
                 if session_options is None:
                     session_options = onnxruntime.SessionOptions()
@@ -778,9 +798,15 @@ class ModelsProcessor(QtCore.QObject):
                         )
                         self.models_pending_build.add(model_name)
 
-                self.models[model_name] = model_instance
+                if _warp_replica:
+                    primary = self.models.get(WARP_MODEL)
+                    if (primary is None or "TensorrtExecutionProvider" not in model_instance.get_providers()
+                            or primary.get_providers() != model_instance.get_providers()):
+                        print("[PERF] Warp replica provider mismatch; keeping one session")
+                        return None
+                self.models[slot] = model_instance
                 print(
-                    f"[INFO] Loading model: {model_name} with provider: {self.provider_name}"
+                    f"[INFO] Loading model: {slot} with provider: {self.provider_name}"
                 )
                 if model_name == "Inswapper128":
                     graph = onnx.load(self.models_path[model_name]).graph
@@ -806,13 +832,41 @@ class ModelsProcessor(QtCore.QObject):
                 if model_instance is not None:
                     del model_instance
                     gc.collect()
-                self.models[model_name] = None
+                self.models[slot] = None
                 return None
 
             finally:
                 # MP-05: Only emit hide_build_dialog when a build was triggered.
                 if build_was_triggered:
                     self.hide_build_dialog.emit()
+
+    def select_warp_session(self, primary):
+        """Return a primary or one experimental replica; never lock during inference."""
+        if not self.warp_replica.enabled:
+            return primary
+        with self.model_lock:
+            if self.models.get(WARP_MODEL) is not primary:
+                return primary
+            if self.device_type != "cuda" or self.provider_name not in ("TensorRT", "TensorRT-Engine"):
+                return primary
+            return self.warp_replica.select(
+                primary,
+                self.models,
+                lambda: torch.cuda.mem_get_info(self.gpu_id)[0],
+                lambda: self.load_model(WARP_MODEL, _warp_replica=True),
+                self._discard_warp_replica,
+            )
+
+    def mark_warp_session_ready(self, session):
+        if self.warp_replica.enabled:
+            with self.model_lock:
+                if self.models.get(WARP_MODEL) is session:
+                    self.warp_replica.ready = True
+
+    def _discard_warp_replica(self):
+        # Caller holds model_lock; active calls retain their own session reference.
+        self.models.pop(WARP_REPLICA, None)
+        gc.collect()
 
     def check_and_clear_pending_build(self, model_name: str) -> bool:
         """
@@ -993,6 +1047,15 @@ class ModelsProcessor(QtCore.QObject):
         with self.model_lock:
             unloaded = False
 
+            if model_name_to_unload == WARP_MODEL:
+                replica = self.models.pop(WARP_REPLICA, None)
+                if replica is not None:
+                    del replica
+                    unloaded = True
+                self.warp_replica.reset()
+            elif model_name_to_unload == WARP_REPLICA:
+                self.warp_replica.reset()
+
             # Handle ONNX models (for CUDA, CPU, and TensorRT providers)
             if model_name_to_unload and model_name_to_unload in self.models:
                 model_instance = self.models[model_name_to_unload]
@@ -1018,6 +1081,9 @@ class ModelsProcessor(QtCore.QObject):
         Used exclusively before a deferred unload to prevent accidental purging.
         """
         from app.ui.widgets.models_toggle_data import MODELS_TOGGLE_MAP
+
+        if model_name == WARP_REPLICA:
+            model_name = WARP_MODEL
 
         # Thread Safety: Use dict() to safely create shallow copies and avoid 'dictionary changed size' errors
         try:
