@@ -173,3 +173,42 @@ To return to the single-session configuration, close the app and run
 `Remove-Item Env:VISOMASTER_WARP_SESSIONS -ErrorAction SilentlyContinue`.
 Default startup stays single-session. The experimental session-first option
 is independent and should remain disabled for this test.
+
+### Phase 3A observed result (RTX 4070 Super, 12 GB)
+
+One complete 1080p two-face render, frames 1–208 (frame 0 omitted to
+exclude repeated previews), confirmed exactly 416 expression calls:
+207 primary WarpSpade inferences and 209 replica inferences. No trace
+events reported errors. These are results from single trials, not repeated
+statistical estimates.
+
+| Metric | Original single session | Two sessions, legacy ordering |
+| --- | ---: | ---: |
+| Frame-worker throughput | 2.653 FPS | 3.761 FPS |
+| Matched frame-worker time | 78.40 s | 55.30 s |
+| Avg expression scope time per face | 545.36 ms | 388.52 ms |
+| Combined model wait per frame (overlapping worker time) | 1693.11 ms | 906.90 ms |
+| Warp mean session wait | 286.61 ms | 110.90 ms |
+| Warp mean inference time | 147.44 ms | 164.12 ms |
+| External monitor reported FPS | 2.39 (earlier 8/2 benchmark) | 3.26 |
+| External monitor peak VRAM | 6254 MiB (earlier 8/2 benchmark) | 7846 MiB |
+
+Phase 2 single-session scheduling benchmark reported 2.40 external FPS
+and 7234 MiB peak VRAM. Internal matched throughput gain against the
+original trace is 41.8%. Warp host inference intervals overlapped for
+29.43 seconds. This establishes concurrent host invocations, not direct
+CUDA kernel overlap measurements. Visual equivalence and sustained
+stability have not been verified.
+
+Next controlled test: leave both faces enabled, 8 threads, 2 requested streams,
+TensorRT-Engine, and the same clip and preset. With the app closed, launch
+with BOTH experimental options enabled:
+```powershell
+$env:VISOMASTER_SESSION_FIRST = "1"
+$env:VISOMASTER_WARP_SESSIONS = "2"
+$env:VISOMASTER_PROFILE_DIR = "$env:USERPROFILE\Desktop\VisoMaster-Profiles\Warp-TwoSessions-SessionFirst"
+& "$portable\python\python.exe" main.py
+```
+Compare against the two-session legacy run, including FPS, both model
+call counts, memory use, combined waits and output quality. Keep both
+experiments opt-in until repeat and longer-clip validation.
